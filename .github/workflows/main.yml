@@ -1,100 +1,373 @@
-name: RDP
+
+name: Secure Fast RDP (Tailscale)
 
 on:
   workflow_dispatch:
+    inputs:
+      android_device_name:
+        description: "Optional: Tailscale device name of your Android phone, for a direct connection test"
+        required: false
+        type: string
+
+permissions: {}
 
 jobs:
   secure-rdp:
     runs-on: windows-latest
-    timeout-minutes: 3600
+    timeout-minutes: 360
 
     steps:
-      - name: Configure Core RDP Settings
+      # --------------------------------------------------
+      # STEP 1: CREATE RDP USER AND CONFIGURE WINDOWS
+      # --------------------------------------------------
+      - name: Configure Windows RDP
+        shell: pwsh
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
         run: |
-          # Enable Remote Desktop and disable Network Level Authentication (if needed)
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
-                             -Name "fDenyTSConnections" -Value 0 -Force
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-                             -Name "UserAuthentication" -Value 0 -Force
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-                             -Name "SecurityLayer" -Value 0 -Force
+          $ErrorActionPreference = "Stop"
 
-          # Remove any existing rule with the same name to avoid duplication
-          netsh advfirewall firewall delete rule name="RDP-Tailscale"
-          
-          # For testing, allow any incoming connection on port 3389
-          netsh advfirewall firewall add rule name="RDP-Tailscale" `
-            dir=in action=allow protocol=TCP localport=3389
+          # Validate password secret
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
+              throw "RDP_PASSWORD secret is missing."
+          }
 
-          # (Optional) Restart the Remote Desktop service to ensure changes take effect
+          if ($env:RDP_PASSWORD.Length -lt 16) {
+              throw "Use an RDP password of at least 16 characters."
+          }
+
+          # Create a secure password object
+          $securePassword = ConvertTo-SecureString `
+              $env:RDP_PASSWORD -AsPlainText -Force
+
+          # Create the RDP user
+          $existingUser = Get-LocalUser `
+              -Name "Skyro" -ErrorAction SilentlyContinue
+
+          if ($existingUser) {
+              Set-LocalUser -Name "Skyro" -Password $securePassword
+          }
+          else {
+              New-LocalUser `
+                  -Name "Skyro" `
+                  -Password $securePassword `
+                  -AccountNeverExpires `
+                  -Description "Temporary Tailscale RDP account"
+          }
+
+          # Standard RDP access; administrator rights are unnecessary
+          Add-LocalGroupMember `
+              -Group "Remote Desktop Users" `
+              -Member "Skyro" `
+              -ErrorAction SilentlyContinue
+
+          # Enable Remote Desktop
+          $rdpPath = "HKLM:\System\CurrentControlSet\Control\Terminal Server"
+
+          Set-ItemProperty `
+              -Path $rdpPath `
+              -Name "fDenyTSConnections" `
+              -Value 0 `
+              -Type DWord
+
+          # Keep Network Level Authentication enabled
+          $rdpTcpPath = Join-Path $rdpPath "WinStations\RDP-Tcp"
+
+          Set-ItemProperty `
+              -Path $rdpTcpPath `
+              -Name "UserAuthentication" `
+              -Value 1 `
+              -Type DWord
+
+          # Leave the default RDP security layer intact.
+
+          # Disable default broad RDP firewall rules.
+          # We will create narrowly scoped rules after Tailscale connects.
+          $defaultRdpRules = Get-NetFirewallRule `
+              -ErrorAction SilentlyContinue |
+              Where-Object {
+                  $_.DisplayGroup -eq "Remote Desktop" -and
+                  $_.Direction -eq "Inbound"
+              }
+
+          if ($defaultRdpRules) {
+              $defaultRdpRules | Disable-NetFirewallRule
+          }
+
+          # Restart RDP service
           Restart-Service -Name TermService -Force
 
-      - name: Create RDP User with Password from Secret
-        run: |
-          $password = "${{ secrets.RDP_PASSWORD }}"
-          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
-          New-LocalUser -Name "Skyro" -Password $securePass -AccountNeverExpires
-          Add-LocalGroupMember -Group "Administrators" -Member "Skyro"
-          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "Skyro"
-          
-          echo "RDP_CREDS=User: Skyro | Password: $password" >> $env:GITHUB_ENV
-          
-          if (-not (Get-LocalUser -Name "Skyro")) {
-              Write-Error "User creation failed"
-              exit 1
-          }
+          Write-Host "Windows RDP configured successfully."
 
+      # --------------------------------------------------
+      # STEP 2: INSTALL TAILSCALE
+      # --------------------------------------------------
       - name: Install Tailscale
+        shell: pwsh
         run: |
-          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
-          $installerPath = "$env:TEMP\tailscale.msi"
-          
-          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
-          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+          $ErrorActionPreference = "Stop"
+
+          $installerPath = Join-Path $env:TEMP "tailscale-setup.msi"
+
+          # Download the latest stable AMD64 MSI
+          $downloadUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi"
+
+          Write-Host "Downloading Tailscale..."
+
+          Invoke-WebRequest `
+              -Uri $downloadUrl `
+              -OutFile $installerPath
+
+          # Install silently
+          $process = Start-Process `
+              -FilePath "msiexec.exe" `
+              -ArgumentList @(
+                  "/i",
+                  "`"$installerPath`"",
+                  "/qn",
+                  "/norestart"
+              ) `
+              -Wait `
+              -PassThru
+
           Remove-Item $installerPath -Force
 
-      - name: Establish Tailscale Connection
-        run: |
-          # Bring up Tailscale with the provided auth key and set a unique hostname
-          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-$env:GITHUB_RUN_ID
-          
-          # Wait for Tailscale to assign an IP
-          $tsIP = $null
-          $retries = 0
-          while (-not $tsIP -and $retries -lt 10) {
-              $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
-              Start-Sleep -Seconds 5
-              $retries++
+          if ($process.ExitCode -notin @(0, 3010)) {
+              throw "Tailscale installation failed. Exit code: $($process.ExitCode)"
           }
-          
-          if (-not $tsIP) {
-              Write-Error "Tailscale IP not assigned. Exiting."
-              exit 1
-          }
-          echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
-      
-      - name: Verify RDP Accessibility
-        run: |
-          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
-          
-          # Test connectivity using Test-NetConnection against the Tailscale IP on port 3389
-          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
-          if (-not $testResult.TcpTestSucceeded) {
-              Write-Error "TCP connection to RDP port 3389 failed"
-              exit 1
-          }
-          Write-Host "TCP connectivity successful!"
 
-      - name: Maintain Connection
+          # Wait for the Tailscale service
+          $service = $null
+
+          for ($i = 0; $i -lt 20; $i++) {
+              $service = Get-Service `
+                  -Name "Tailscale" `
+                  -ErrorAction SilentlyContinue
+
+              if ($service) {
+                  break
+              }
+
+              Start-Sleep -Seconds 2
+          }
+
+          if (-not $service) {
+              throw "Tailscale service was not installed."
+          }
+
+          Start-Service -Name "Tailscale" `
+              -ErrorAction SilentlyContinue
+
+          Write-Host "Tailscale installed."
+
+      # --------------------------------------------------
+      # STEP 3: CONNECT TO YOUR TAILSCALE NETWORK
+      # --------------------------------------------------
+      - name: Establish Tailscale Connection
+        shell: pwsh
+        env:
+          TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+          ANDROID_DEVICE_NAME: ${{ inputs.android_device_name }}
         run: |
-          Write-Host "`n=== RDP ACCESS ==="
+          $ErrorActionPreference = "Stop"
+
+          if ([string]::IsNullOrWhiteSpace($env:TAILSCALE_AUTH_KEY)) {
+              throw "TAILSCALE_AUTH_KEY secret is missing."
+          }
+
+          $tailscale = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+          if (-not (Test-Path $tailscale)) {
+              throw "Tailscale executable not found."
+          }
+
+          # Generate a unique hostname for every workflow run
+          $hostname = "gh-rdp-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $hostname = $hostname.ToLowerInvariant()
+
+          Write-Host "Connecting to Tailscale..."
+
+          # Authenticate and connect
+          # The auth key should already have the tag configured.
+          & $tailscale up `
+              "--authkey=$env:TAILSCALE_AUTH_KEY" `
+              "--hostname=$hostname" `
+              "--accept-dns=false"
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "Tailscale connection failed."
+          }
+
+          # Wait for Tailscale IPv4 address
+          $tsIP = $null
+
+          for ($i = 0; $i -lt 30; $i++) {
+              $candidate = & $tailscale ip -4 2>$null |
+                  Select-Object -First 1
+
+              $candidate = "$candidate".Trim()
+
+              if ($candidate -match '^100\.\d{1,3}\.\d{1,3}\.\d{1,3}$') {
+                  $tsIP = $candidate
+                  break
+              }
+
+              Start-Sleep -Seconds 3
+          }
+
+          if (-not $tsIP) {
+              throw "Tailscale did not assign an IPv4 address."
+          }
+
+          # Pass connection details to subsequent steps
+          Add-Content `
+              -Path $env:GITHUB_ENV `
+              -Value "TAILSCALE_IP=$tsIP"
+
+          Add-Content `
+              -Path $env:GITHUB_ENV `
+              -Value "TAILSCALE_HOSTNAME=$hostname"
+
+          Write-Host "================================"
+          Write-Host "Tailscale connected successfully."
+          Write-Host "Hostname: $hostname"
+          Write-Host "Tailscale IP: $tsIP"
+          Write-Host "================================"
+
+          # Optional: test the path to your Android device
+          if (-not [string]::IsNullOrWhiteSpace($env:ANDROID_DEVICE_NAME)) {
+              Write-Host "Testing connection to Android..."
+
+              & $tailscale ping $env:ANDROID_DEVICE_NAME
+
+              if ($LASTEXITCODE -ne 0) {
+                  Write-Warning "Android connectivity test did not succeed. Check device name and tailnet permissions."
+              }
+          }
+
+      # --------------------------------------------------
+      # STEP 4: CONFIGURE RESTRICTED FIREWALL RULES
+      # --------------------------------------------------
+      - name: Configure RDP and UDP Firewall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $tsIP = $env:TAILSCALE_IP
+
+          if (-not $tsIP) {
+              throw "Tailscale IP is missing."
+          }
+
+          # RDP TCP: allow only Tailscale source addresses,
+          # and only when connecting to this runner's Tailscale IP.
+          New-NetFirewallRule `
+              -Name "RDP-Tailscale-TCP" `
+              -DisplayName "RDP over Tailscale TCP" `
+              -Direction Inbound `
+              -Action Allow `
+              -Protocol TCP `
+              -LocalPort 3389 `
+              -LocalAddress $tsIP `
+              -RemoteAddress "100.64.0.0/10" `
+              -Profile Any
+
+          # RDP UDP: optional UDP transport for Remote Desktop.
+          New-NetFirewallRule `
+              -Name "RDP-Tailscale-UDP" `
+              -DisplayName "RDP over Tailscale UDP" `
+              -Direction Inbound `
+              -Action Allow `
+              -Protocol UDP `
+              -LocalPort 3389 `
+              -LocalAddress $tsIP `
+              -RemoteAddress "100.64.0.0/10" `
+              -Profile Any
+
+          # Tailscale WireGuard UDP transport.
+          # This permits the default local UDP listener port.
+          New-NetFirewallRule `
+              -Name "Tailscale-WireGuard-UDP" `
+              -DisplayName "Tailscale Direct UDP" `
+              -Direction Inbound `
+              -Action Allow `
+              -Protocol UDP `
+              -LocalPort 41641 `
+              -Profile Any
+
+          Write-Host "Tailscale firewall rules configured."
+
+      # --------------------------------------------------
+      # STEP 5: VERIFY RDP SERVICE
+      # --------------------------------------------------
+      - name: Verify RDP Accessibility
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          # Wait for RDP to start listening on TCP 3389.
+          $listener = $null
+
+          for ($i = 0; $i -lt 30; $i++) {
+              $listener = Get-NetTCPConnection `
+                  -State Listen `
+                  -LocalPort 3389 `
+                  -ErrorAction SilentlyContinue
+
+              if ($listener) {
+                  break
+              }
+
+              Start-Sleep -Seconds 2
+          }
+
+          if (-not $listener) {
+              throw "RDP is not listening on TCP port 3389."
+          }
+
+          Write-Host "RDP TCP listener detected."
+
+          Write-Host "================================"
+          Write-Host "RDP endpoint: $env:TAILSCALE_IP"
+          Write-Host "RDP port: 3389"
+          Write-Host "RDP UDP firewall rule: Enabled"
+          Write-Host "================================"
+
+      # --------------------------------------------------
+      # STEP 6: MAINTAIN CONNECTION
+      # --------------------------------------------------
+      - name: Maintain RDP Connection
+        shell: pwsh
+        run: |
+          Write-Host ""
+          Write-Host "========================================"
+          Write-Host "          RDP ACCESS DETAILS"
+          Write-Host "========================================"
           Write-Host "Address: $env:TAILSCALE_IP"
-          Write-Host "Username: Skyro"
-          Write-Host "Password: $(echo $env:RDP_CREDS)"
-          Write-Host "==================`n"
-          
-          # Keep runner active indefinitely (or until manually cancelled)
+          Write-Host "Port: 3389"
+          Write-Host "Username: .\Skyro"
+          Write-Host "Password: GitHub RDP_PASSWORD secret"
+          Write-Host "========================================"
+          Write-Host ""
+          Write-Host "Keep this workflow running while using RDP."
+
           while ($true) {
-              Write-Host "[$(Get-Date)] RDP Active - Use Ctrl+C in workflow to terminate"
+              Write-Host "[$(Get-Date -Format 'HH:mm:ss')] RDP session active."
               Start-Sleep -Seconds 300
           }
+
+      # --------------------------------------------------
+      # STEP 7: CLEANUP
+      # --------------------------------------------------
+      - name: Disconnect Tailscale
+        if: always()
+        shell: pwsh
+        run: |
+          $tailscale = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+          if (Test-Path $tailscale) {
+              Write-Host "Disconnecting Tailscale..."
+              & $tailscale logout
+          }
+
+          Write-Host "Cleanup completed."
