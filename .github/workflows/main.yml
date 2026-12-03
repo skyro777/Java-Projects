@@ -32,8 +32,8 @@ jobs:
               throw "RDP_PASSWORD secret is missing."
           }
 
-          if ($env:RDP_PASSWORD.Length -lt 16) {
-              throw "Use an RDP password of at least 16 characters."
+          if ($env:RDP_PASSWORD.Length -lt 8) {
+              throw "Use an RDP password of at least 8 characters."
           }
 
           # Create a secure password object
